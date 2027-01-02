@@ -1,15 +1,17 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
-  ActivityIndicator, Alert, Platform, Pressable, SafeAreaView, ScrollView, Share,
+  ActivityIndicator, Alert, Platform, Pressable, ScrollView,
   StatusBar, StyleSheet, Text, TextInput, View, useWindowDimensions,
 } from 'react-native';
+import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
 import {
   activeCards, activeDecks, dailyReviewCounts, dueCards, emptySnapshot,
-  makeCard, makeDeck, mergeSnapshots, progress, rateCard, validateSnapshot, importAsNewDecks,
+  makeCard, makeDeck, mergeSnapshots, progress, rateCard, importAsNewDecks,
   deleteDeckData, deleteCardData, clearAllData,
   type Card, type Deck, type Grade, type Snapshot,
 } from './src/domain';
 import { loadSnapshot, saveSnapshot } from './src/storage';
+import { exportBackupFile, pickBackupFile } from './src/backup-file';
 import { useGoogleDriveAuth } from './src/google';
 import { syncDrive, listMyDriveFiles, readMyDriveFile, saveMyDriveFile,
   removeMyDriveFile, removeAllMyDriveFiles, readPickedJsonFile, type MyDriveFile } from './src/drive';
@@ -34,7 +36,7 @@ function Button({ label, onPress, variant = 'primary', disabled = false, small =
   const backgroundColor = variant === 'primary' ? C.purple : variant === 'yellow' ? C.yellow : variant === 'danger' ? '#4B2736' : C.panel2;
   const color = variant === 'primary' || variant === 'yellow' ? C.bg : variant === 'danger' ? C.red : C.white;
   return <Pressable accessibilityRole="button" accessibilityLabel={label} disabled={disabled} onPress={onPress}
-    style={({ pressed }) => [{ backgroundColor, paddingVertical: small ? 10 : 14, paddingHorizontal: small ? 14 : 18, borderRadius: 13, opacity: disabled ? 0.4 : pressed ? 0.8 : 1, alignItems: 'center', justifyContent: 'center' }] }>
+    style={({ pressed }) => [{ backgroundColor, minHeight: 44, paddingVertical: small ? 10 : 14, paddingHorizontal: small ? 14 : 18, borderRadius: 13, opacity: disabled ? 0.4 : pressed ? 0.8 : 1, alignItems: 'center', justifyContent: 'center' }] }>
     <Text style={{ color, fontWeight: '800', fontSize: small ? 13 : 15 }}>{label}</Text>
   </Pressable>;
 }
@@ -56,6 +58,10 @@ function Metric({ value, label, color = C.white }: { value: string | number; lab
 }
 
 export default function App() {
+  return <SafeAreaProvider><FlashcardApp /></SafeAreaProvider>;
+}
+
+function FlashcardApp() {
   const { width } = useWindowDimensions();
   const wide = width >= 760;
   const [tab, setTab] = useState<Tab>('home');
@@ -63,6 +69,8 @@ export default function App() {
   const snapshotRef = useRef(snapshot);
   const saving = useRef<Promise<void>>(Promise.resolve());
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState('');
+  const [loadAttempt, setLoadAttempt] = useState(0);
   const [notice, setNotice] = useState('');
   const [selectedDeck, setSelectedDeck] = useState<string | null>(null);
   const [studyDeck, setStudyDeck] = useState<string | undefined>(undefined);
@@ -91,10 +99,10 @@ export default function App() {
   useEffect(() => {
     let live = true;
     loadSnapshot().then(s => {
-      if (live) { snapshotRef.current = s; setSnapshot(s); }
-    }).catch(e => { if (live) notify(String(e.message || e)); }).finally(() => { if (live) setLoading(false); });
+      if (live) { snapshotRef.current = s; setSnapshot(s); setLoadError(''); }
+    }).catch(e => { if (live) setLoadError(String(e.message || e)); }).finally(() => { if (live) setLoading(false); });
     return () => { live = false; };
-  }, []);
+  }, [loadAttempt]);
 
   const mutate = useCallback((fn: (s: Snapshot) => Snapshot) => {
     const updated = fn(snapshotRef.current);
@@ -114,7 +122,7 @@ export default function App() {
   const runAutoSync = useCallback(async () => {
     const t = autoTargetRef.current;
     const token = authTokenRef.current;
-    if (Platform.OS !== 'web' || !t || !token || loading) return;
+    if (Platform.OS !== 'web' || !t || !token || loading || loadError) return;
     if (autoBusyRef.current) { autoPendingRef.current = true; return; }
     autoBusyRef.current = true;
     setAutoStatus('Syncing...');
@@ -148,7 +156,7 @@ export default function App() {
         void Promise.resolve().then(runAutoSync);
       }
     }
-  }, [loading]);
+  }, [loading, loadError]);
   useEffect(() => {
     if (!auth.token || !autoTarget || loading || Platform.OS !== 'web') {
       if (!auth.token && autoTarget) setAutoStatus('Paused: connect Google account');
@@ -409,34 +417,37 @@ export default function App() {
     });
   }
   async function exportJson() {
-    const json = JSON.stringify(snapshotRef.current, null, 2);
-    if (Platform.OS === 'web' && typeof document !== 'undefined') {
-      const blob = new Blob([json], { type: 'application/json' });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url; a.download = 'service-backup.json'; a.click();
-      URL.revokeObjectURL(url);
-      notify('JSON backup exported.');
-    } else {
-      try { await Share.share({ message: json, title: 'DIY FrashCard backup' }); }
-      catch (error) { notify(String((error as Error).message)); }
-    }
+    setBusy(true);
+    try {
+      // Export the current data, even if a prior storage write failed.
+      const message = await exportBackupFile(JSON.stringify(snapshotRef.current, null, 2));
+      if (message) notify(message);
+    } catch (error) { notify(`Export failed: ${String((error as Error).message || error)}`); }
+    finally { setBusy(false); }
   }
-  function importJson() {
-    if (Platform.OS !== 'web' || typeof document === 'undefined') { notify('JSON import is currently supported on Web only.'); return; }
-    const input = document.createElement('input');
-    input.type = 'file'; input.accept = '.json,application/json';
-    input.onchange = async () => {
-      try {
-        const file = input.files?.[0]; if (!file) return;
-        if (file.size > 20 * 1024 * 1024) throw new Error('The file must be 20 MB or smaller.');
-        const data: unknown = JSON.parse(await file.text());
-        validateSnapshot(data);
-        mutate(s => mergeSnapshots(s, data));
-        notify('Backup imported and merged with existing data.');
-      } catch (error) { notify(String((error as Error).message)); }
-    };
-    input.click();
+  async function importJson(asNew = false) {
+    // Native picker returns a cancellation result. Older web browsers may not
+    // emit a cancel event, so never lock the UI while waiting for a Web picker.
+    if (Platform.OS !== 'web') setBusy(true);
+    let merged = false;
+    try {
+      const data = await pickBackupFile();
+      if (!data) return;
+      setBusy(true);
+      const incoming = asNew ? importAsNewDecks(data) : data;
+      mutate(s => mergeSnapshots(s, incoming));
+      merged = true;
+      await saving.current;
+      setSelectedDeck(null);
+      setStudyDeck(undefined);
+      setRevealed(false);
+      setEditingCard(null);
+      setFront('');
+      setBack('');
+      notify(asNew ? 'JSON imported as new decks. Review progress reset for the new copies.'
+        : 'Backup imported and saved. Existing data merged by ID.');
+    } catch (error) { notify(`Import failed: ${String((error as Error).message || error)}${merged ? ' Data is in memory but not confirmed saved. Export a JSON backup before closing.' : ''}`); }
+    finally { setBusy(false); }
   }
   function addSample() {
     const deck = makeDeck('Math Fundamentals', 'Example flashcards');
@@ -449,6 +460,13 @@ export default function App() {
     notify('Example cards added.');
   }
   if (loading) return <SafeAreaView style={styles.root}><ActivityIndicator color={C.purple} size="large" style={{ marginTop: 130 }}/></SafeAreaView>;
+
+  if (loadError) return <SafeAreaView style={[styles.root, { padding: 24, justifyContent: 'center', gap: 16 }]}>
+    <Text style={styles.panelTitle}>Local data could not be loaded</Text>
+    <Text style={styles.muted}>{loadError}</Text>
+    <Text style={styles.muted}>Your existing data was not overwritten. Retry loading before making changes.</Text>
+    <Button label="Retry" onPress={() => { setLoading(true); setLoadAttempt(n => n + 1); }}/>
+  </SafeAreaView>;
 
   return <SafeAreaView style={styles.root}>
     <StatusBar barStyle="light-content" />
@@ -467,7 +485,7 @@ export default function App() {
         {nav('settings', '⚙', 'Settings & Sync')}
         <View style={{ flex: 1 }}/><Text style={[styles.muted, { fontSize: 11 }]}>LOCAL FIRST · FREE TIER</Text>
       </View>}
-      <ScrollView style={{ flex: 1 }} contentContainerStyle={{ width: '100%', maxWidth: 1060, alignSelf: 'center', paddingHorizontal: wide ? 32 : 18, paddingTop: 25, paddingBottom: 80 }}>
+      <ScrollView style={{ flex: 1 }} keyboardShouldPersistTaps="handled" contentContainerStyle={{ width: '100%', maxWidth: 1060, alignSelf: 'center', paddingHorizontal: wide ? 32 : 18, paddingTop: 25, paddingBottom: 80 }}>
         {notice !== '' && <Pressable onPress={() => setNotice('')} style={styles.notice}><Text style={{ color: C.yellow, flex: 1 }}>{notice}</Text><Text style={{ color: C.yellow }}>×</Text></Pressable>}
         {tab === 'home' && <>
           <Text style={styles.eyebrow}>LEARNING OVERVIEW</Text>
@@ -555,7 +573,7 @@ export default function App() {
           {current ? <>
             <View style={[styles.studyCard, { minHeight: wide ? 380 : 330 }]}>
               <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}><Pill text={decks.find(d => d.id === current.deckId)?.name || 'Card'}/><Text style={styles.muted}>{queue.length} remaining</Text></View>
-              <View style={{ flex: 1, alignItems: 'center', justifyContent: 'center', gap: 17 }}>
+              <View style={{ flex: 1, width: '100%', alignItems: 'center', justifyContent: 'center', gap: 17 }}>
                 <Text style={styles.studyLabel}>{revealed ? 'ANSWER' : 'QUESTION'}</Text>
                 {(revealed ? current.back : current.front).includes('$')
                   ? <MathContent content={revealed ? current.back : current.front} fontSize={wide ? 25 : 21} center dom={{ matchContents: true, scrollEnabled: false }}/>
@@ -564,11 +582,11 @@ export default function App() {
               {!revealed && <Button label="Show Answer" onPress={() => setRevealed(true)} variant="yellow"/>}
               {revealed && <Text style={[styles.muted, { textAlign: 'center' }]}>How well did you remember it?</Text>}
             </View>
-            {revealed && <View style={[styles.ratings, { flexDirection: wide ? 'row' : 'column' }]}>
-              <View style={{ flex: 1 }}><Button label="Again" variant="danger" onPress={() => review(0)}/></View>
-              <View style={{ flex: 1 }}><Button label="Hard" variant="subtle" onPress={() => review(1)}/></View>
-              <View style={{ flex: 1 }}><Button label="Good" onPress={() => review(2)}/></View>
-              <View style={{ flex: 1 }}><Button label="Easy" variant="yellow" onPress={() => review(3)}/></View>
+            {revealed && <View style={[styles.ratings, { flexDirection: 'row', flexWrap: wide ? 'nowrap' : 'wrap' }]}>
+              <View style={{ flex: 1, minWidth: wide ? 0 : '45%' }}><Button label="Again" variant="danger" onPress={() => review(0)}/></View>
+              <View style={{ flex: 1, minWidth: wide ? 0 : '45%' }}><Button label="Hard" variant="subtle" onPress={() => review(1)}/></View>
+              <View style={{ flex: 1, minWidth: wide ? 0 : '45%' }}><Button label="Good" onPress={() => review(2)}/></View>
+              <View style={{ flex: 1, minWidth: wide ? 0 : '45%' }}><Button label="Easy" variant="yellow" onPress={() => review(3)}/></View>
             </View>}
             <Text style={[styles.muted, { marginTop: 18, textAlign: 'center' }]}>Your rating determines the next review date.</Text>
           </> : <View style={[styles.empty, { paddingVertical: 58 }]}><Text style={{ fontSize: 44 }}>✦</Text>
@@ -581,11 +599,21 @@ export default function App() {
         {tab === 'settings' && <>
           <Text style={styles.eyebrow}>DATA & SYNC</Text>
           <Text style={styles.pageTitle}>Settings & Data Sync</Text>
-          <Text style={[styles.muted, { marginTop: 12, marginBottom: 22 }]}>Cards and review history are stored locally first. Google Drive sync is manual.</Text>
+          <Text style={[styles.muted, { marginTop: 12, marginBottom: 22 }]}>Cards and review history are stored on this device. Google Drive is optional.</Text>
+          <View style={styles.panel}>
+            <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}><Text style={styles.panelTitle}>Local backup</Text><Pill text="No login needed" color={C.green}/></View>
+            <Text style={styles.muted}>Import a JSON backup from this device. Merge preserves IDs and review history; new decks create independent copies with reset progress.</Text>
+            <View style={styles.buttonRow}>
+              <Button label="Import JSON (merge)" onPress={() => void importJson()} disabled={busy}/>
+              <Button label="Import as new decks" onPress={() => void importJson(true)} variant="subtle" disabled={busy}/>
+              <Button label={Platform.OS === 'android' ? 'Save JSON to device' : 'Export JSON'} onPress={() => void exportJson()} variant="subtle" disabled={busy}/>
+            </View>
+          </View>
+          <SectionTitle title="Optional cloud sync" />
           <View style={styles.panel}>
             <View style={{ flexDirection: 'row', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}><Text style={styles.panelTitle}>Google Drive</Text><Pill text={auth.token ? 'Connected' : 'Not Connected'} color={auth.token ? C.green : C.muted}/></View>
             <Text style={styles.muted}>Data is stored in the private appDataFolder. Access to your entire Drive is not required.</Text>
-            {!auth.configured && <Text style={{ color: C.yellow, lineHeight: 22 }}>Google OAuth Client ID is not configured. Follow the setup instructions in README.md.</Text>}
+            {!auth.configured && <Text style={{ color: C.yellow, lineHeight: 22 }}>Google Drive is not configured. You can study offline and use local JSON backups without it.</Text>}
             <View style={styles.buttonRow}>
               {!auth.token ? <Button label="Connect Google Account" disabled={!auth.configured || busy} onPress={() => { void auth.connect().catch(e => notify(String(e.message || e))); }}/>
                 : <><Button label={busy ? 'Syncing…' : 'Sync with Drive'} disabled={busy} onPress={() => void driveSync()}/><Button label="Disconnect" variant="subtle" disabled={busy} onPress={auth.disconnect}/></>}
@@ -593,6 +621,7 @@ export default function App() {
             <Text style={[styles.muted, { fontSize: 12 }]}>Sync devices one at a time. Concurrent edits are not strictly protected against conflicts.</Text>
           </View>
           {/* DIY_FLASHCARD_AUTO_SYNC_V1: explicitly linked visible Drive file */}
+          {Platform.OS === 'web' && <>
           <SectionTitle title="Automatic sync · My Drive" caption="A linked JSON stays selected across reloads in this browser." />
           <View style={styles.panel}>
             <Text style={styles.muted}>Target: {autoTarget?.name || 'Not linked'}</Text>
@@ -613,14 +642,15 @@ export default function App() {
             </View>}
             <Text style={[styles.muted, { fontSize: 12 }]}>App edits upload after ~2.5 seconds; Drive changes are checked every 60 seconds while this tab is open and your Google account is connected. The app can create My Drive/diy-flashcard/flashcards.json automatically. Files uploaded separately into that folder are NOT discovered with drive.file permission; link an existing JSON once instead.</Text>
           </View>
+          </>}
           {/* YOU_FLASHCARD_DRIVE_V1 — My Drive direct read/write */}
-          <SectionTitle title="My Drive · Visible JSON files" caption="Save JSON backups or import a manually uploaded file with Google Picker." />
+          <SectionTitle title="My Drive · Visible JSON files" caption={Platform.OS === 'web' ? "Save JSON backups or import a manually uploaded file with Google Picker." : "Save and load app-created Drive backups."} />
           <View style={styles.panel}>
             <Text style={styles.muted}>Files are visible in My Drive and can be downloaded or edited. This uses the limited drive.file permission, not full Drive access.</Text>
             <View style={styles.buttonRow}>
               <Button label="Save all to My Drive" onPress={() => void saveVisibleDrive()} disabled={!auth.token || busy} />
               <Button label="List files in My Drive" onPress={() => void refreshDriveFiles()} disabled={!auth.token || busy} variant="subtle" />
-              <Button label="Pick JSON from My Drive" onPress={() => void importWithPicker()} disabled={!auth.token || busy || Platform.OS !== 'web'} variant="yellow" />
+              {Platform.OS === 'web' && <Button label="Pick JSON from My Drive" onPress={() => void importWithPicker()} disabled={!auth.token || busy} variant="yellow" />}
             </View>
             {driveFiles.map(file => <View key={file.id} style={{ gap: 8, borderTopColor: C.border, borderTopWidth: 1, paddingTop: 12 }}>
               <Text style={styles.itemTitle} numberOfLines={2}>{file.name}</Text>
@@ -629,16 +659,12 @@ export default function App() {
                 <Button label="Delete Drive file" small disabled={busy} variant="danger" onPress={() => deleteVisibleFile(file)} />
               </View>
             </View>)}
-            <Text style={[styles.muted, { fontSize: 12 }]}>App-created backups appear in the list above. For manually uploaded JSON, use Pick JSON from My Drive. Imports create fresh decks (review progress resets), leaving old deletion records intact. Sync hidden Drive separately.</Text>
+            <Text style={[styles.muted, { fontSize: 12 }]}>{Platform.OS === 'web' ? 'App-created backups appear above. Use Pick JSON from My Drive for manually uploaded JSON (fresh decks and reset review progress).' : 'App-created backups appear above. To import other JSON files, download them to your device and use Local backup.'}</Text>
           </View>
           <SectionTitle title="Danger zone" />
           <View style={styles.panel}>
             <Text style={styles.muted}>Delete every local deck, card and review. If connected, also propagate deletions to hidden Drive sync and delete app-created My Drive backups. Two confirmations are required.</Text>
             <Button label="DELETE ALL STUDY DATA" variant="danger" disabled={busy} onPress={clearEverything} />
-          </View>
-          <SectionTitle title="Backup" />
-          <View style={styles.panel}><Text style={styles.muted}>Export a JSON backup and import it when needed. Imports also merge deletion records.</Text>
-            <View style={styles.buttonRow}><Button label="Export JSON" onPress={() => void exportJson()} variant="subtle"/><Button label="Import JSON (Web)" onPress={importJson} variant="subtle" disabled={Platform.OS !== 'web'}/></View>
           </View>
           <SectionTitle title="Learning Data" />
           <View style={styles.panel}><Text style={styles.muted}>Decks: {decks.length} · Cards: {cards.length} · Reviews: {snapshot.reviews.length}</Text>
@@ -691,7 +717,7 @@ const styles = StyleSheet.create({
   panel: { backgroundColor: C.panel, borderWidth: 1, borderColor: C.border, borderRadius: 17, padding: 19, gap: 17 },
   panelTitle: { color: C.white, fontSize: 18, fontWeight: '800' },
   formLabel: { color: C.white, fontSize: 13, fontWeight: '700' },
-  input: { color: C.white, backgroundColor: C.bg, borderColor: C.border, borderWidth: 1, borderRadius: 12, paddingVertical: 12, paddingHorizontal: 14, fontSize: 15 },
+  input: { color: C.white, backgroundColor: C.bg, borderColor: C.border, borderWidth: 1, borderRadius: 12, paddingVertical: 12, paddingHorizontal: 14, fontSize: 16 },
   buttonRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 9, marginTop: 5 },
   deckTile: { backgroundColor: C.panel, borderRadius: 17, borderWidth: 1, borderColor: C.border, padding: 18, marginBottom: 12, flexDirection: 'row', alignItems: 'center', gap: 8 },
   itemTitle: { color: C.white, fontWeight: '800', fontSize: 16, lineHeight: 24 },

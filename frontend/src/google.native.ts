@@ -2,13 +2,13 @@ import { useCallback, useEffect, useState } from 'react';
 import * as Google from 'expo-auth-session/providers/google';
 import * as WebBrowser from 'expo-web-browser';
 import { Platform } from 'react-native';
-WebBrowser.maybeCompleteAuthSession();
 const ANDROID = process.env.EXPO_PUBLIC_GOOGLE_ANDROID_CLIENT_ID || '';
 const IOS = process.env.EXPO_PUBLIC_GOOGLE_IOS_CLIENT_ID || '';
-export function useGoogleDriveAuth(): { token: string | null; configured: boolean; connect: () => Promise<void>; disconnect: () => void } {
-  const configured = Platform.OS === 'ios' ? !!IOS : !!ANDROID;
-  // Placeholder prevents hook initialization from throwing in local-only mode.
-  // Login remains disabled until the real per-platform OAuth client is configured.
+type Auth = { token: string | null; configured: boolean; connect: () => Promise<void>; disconnect: () => void };
+const configured = Platform.OS === 'ios' ? !!IOS : !!ANDROID;
+if (configured) WebBrowser.maybeCompleteAuthSession();
+
+function useConfiguredGoogleDriveAuth(): Auth {
   const [, result, promptAsync] = Google.useAuthRequest({
     iosClientId: IOS || 'not-configured',
     androidClientId: ANDROID || 'not-configured',
@@ -29,3 +29,14 @@ export function useGoogleDriveAuth(): { token: string | null; configured: boolea
   }, [configured, promptAsync]);
   return { token, configured, connect, disconnect: () => setToken(null) };
 }
+
+// Choose once at module initialization, not conditionally during a render.
+// With no OAuth Client ID, Expo AuthSession is never initialized.
+function useLocalOnlyAuth(): Auth {
+  return {
+    token: null, configured: false,
+    connect: async () => { throw new Error('Google Drive is optional and is not configured.'); },
+    disconnect: () => {},
+  };
+}
+export const useGoogleDriveAuth = configured ? useConfiguredGoogleDriveAuth : useLocalOnlyAuth;

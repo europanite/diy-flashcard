@@ -16,7 +16,7 @@ type Props = {
 };
 
 type Piece = { text: string; math: boolean; block: boolean };
-export function parseMath(content: string): Piece[] {
+function parseMath(content: string): Piece[] {
   const result: Piece[] = [];
   const re = /(\$\$[\s\S]+?\$\$|\$[^$\n]+?\$)/g;
   let start = 0;
